@@ -1,22 +1,15 @@
 # WATO x UWRT Mars Rover Autonomy
 
-A ROS 2 navigation stack that works the way NASA's Perseverance rover navigates, running against a procedurally generated Mars world in Ignition Gazebo. Everything runs in Docker, including on an Apple Silicon Mac.
+A ROS 2 rover that drives itself across a simulated Mars, with no GPS, using the same approach as NASA's Perseverance. Everything runs in Docker (Linux or Apple Silicon Mac) and you watch it in Foxglove.
 
-| Perseverance | This repo |
-| --- | --- |
-| ENav: candidate path tree, cheap ranking, then ACE on the best few | `enav` + `rover_core/planner`, `rover_core/ace` |
-| ACE (Approximate Clearance Evaluation, Otsu et al. 2020) | Closed-form interval bounds on rocker, bogie, tilt and belly clearance |
-| Stereo navcam → 2.5D height map | Mast RGB-D navcam → rolling 5 cm height map |
-| Visual odometry overriding wheel odometry | `visual_odometry` (ORB + PnP/RANSAC) replaces wheel motion over each VO interval |
-| IMU + sun finding for attitude | Gyro + gravity + sun sensor attitude filter (Mahony, TRIAD init) |
-| Slip, tilt and suspension fault protection | `mobility` fault monitor, stop and wait for the ground (or auto back-out) |
-| Orbital map localization (HiRISE / Mars Global Localization) | `global_localization`: local height map matched to an orbital DEM |
-| No GPS | No GPS |
+![The rover driving all six waypoints of the traverse in Foxglove](assets/foxglove/traverse.webp)
+
+*The full `traverse` scenario at 16× speed: a startup look-around, then all six waypoints in about 6.5 minutes. ([8× video with the full Foxglove layout](assets/foxglove/traverse_8x.mp4))*
 
 ## Quick start
 
-1. Install [Docker Desktop](https://www.docker.com/products/docker-desktop/) (Mac) or Docker Engine (Linux). On a Mac, give Docker at least 8 GB of memory (Settings → Resources).
-2. Build and start the simulator, the rover and Foxglove:
+1. Install Docker (Docker Desktop on Mac, with at least 8 GB of memory under Settings → Resources).
+2. Build and start the simulator, the rover and the Foxglove bridge:
 
    ```bash
    ./watod build
@@ -26,147 +19,160 @@ A ROS 2 navigation stack that works the way NASA's Perseverance rover navigates,
    ./watod up
    ```
 
-   The first build takes a while: it pulls `ros:humble-ros-base`, installs Ignition Fortress and generates the Mars world.
-   - `PLATFORM="local"` in `watod-config.sh` uses a public base image, so no GHCR login is needed. Set it to `arm64`/`amd64` to use the WATonomous images instead.
-   - Without a GHCR login, the build prints `failed to configure registry cache importer ... 403`. That is only the optional remote build cache; the build continues.
-3. Watch it:
-   - **Foxglove**: open [Foxglove](https://app.foxglove.dev), *Open connection* → `ws://localhost:<FOXGLOVE_BRIDGE_PORT>` (the port is in `modules/.env`), then *Import layout* → `config/rover_foxglove_config.json`.
-   - **Gazebo**: open [app.gazebosim.org/visualization](https://app.gazebosim.org/visualization) and connect to `ws://localhost:<GAZEBO_PORT>`.
+   The first build takes a while. A `failed to configure registry cache importer ... 403` warning is harmless.
+3. Open Foxglove ([desktop app](https://foxglove.dev/download) or [app.foxglove.dev](https://app.foxglove.dev)):
+   - *Open connection* → `ws://localhost:<FOXGLOVE_BRIDGE_PORT>`. The port is in `modules/.env`.
+   - *Import layout* → `config/rover_foxglove_config.json`.
 
-The default scenario is a long traverse: the rover spins once in place to map its surroundings, then drives to six waypoints on its own. Pick another with the `SCENARIO` variable, e.g. `manual` to choose the goals yourself:
+The rover spins once to map its surroundings, then drives a ~140 m loop through six waypoints. It takes about 6 minutes.
+
+> If Foxglove can't connect, check that a VPN isn't blocking local Docker ports.
+
+## How it works
+
+### Why a rover has to drive itself
+
+Mars is 4 to 24 light-minutes from Earth. By the time a "stop!" from Earth arrives, the rover has already hit the rock. So nobody joysticks Perseverance. Engineers send a goal ("drive to that outcrop 100 m away"), and the rover works out every step itself.
+
+It does this without the tools a car would use. Mars has no GPS satellites, and no global magnetic field, so a compass is useless. The rover has its own sensors, an orbital photo-map made before it landed, and a lot of caution.
+
+Driving itself comes down to four jobs, repeated twice a second:
+
+1. **Where am I?** Estimate position and heading.
+2. **What's around me?** Build a 3D map of the ground ahead.
+3. **Which way is safe?** Pick a path that won't tip, beach or trap the rover.
+4. **Drive, and watch for trouble.** Follow the path, and stop the moment something looks wrong.
+
+Each job is a ROS 2 node (a separate program that publishes and subscribes to messages):
+
+```mermaid
+flowchart LR
+  sim[Gazebo: rover + Mars world] -- IMU, wheels, sun --> loc[localization]
+  sim -- navcam images --> vo[visual_odometry] --> loc
+  loc -- pose --> enav
+  sim -- navcam depth --> enav
+  enav -- height map --> gl[global_localization] -- orbital fix --> enav
+  enav -- chosen path --> mob[mobility] -- wheel speeds --> sim
+```
+
+### The rover and its sensors
+
+The rover is a six-wheeled **rocker-bogie**, the suspension on every NASA Mars rover. On each side, a *rocker* holds the front wheel and pivots on the body. A smaller *bogie* hangs off its back end and holds the middle and rear wheels. A *differential* links the two rockers, so when one side climbs, the other side drops, and the body tilts only half as much. All six wheels stay on the ground, and the rover can roll over rocks about as tall as a wheel.
+
+| Sensor | What it measures |
+| --- | --- |
+| **Navcam** (mast camera) | A colour image, plus depth: how far away every pixel is |
+| **IMU** | Gyro: how fast it is rotating. Accelerometer: which way gravity pulls |
+| **Sun sensor** | The direction of the sun |
+| **Wheel encoders** | How far each wheel has turned |
+| **Suspension angles** | The rocker and bogie joint angles |
+
+[Gazebo](https://gazebosim.org) simulates the rover and a 60 m × 60 m patch of Mars with craters, mounds, boulders and a sand dune. The autonomy never reads where the rover *really* is. It only sees what its sensors see, like the real thing.
+
+### 1. Where am I? (`localization`, `visual_odometry`, `global_localization`)
+
+Every sensor drifts or fails in some way, so the rover stacks three estimates, each fixing the one before it.
+
+**Which way it's facing.** Adding up the gyro's rotation rate gives orientation, but small gyro errors add up. Two references pull it back: gravity tells the rover which way is *down* (so it knows its tilt), and the sun tells it which way is *east*, because the sun's position in the sky at a given time is known. A filter blends all three.
+
+**How far it's moved.** Counting wheel turns gives distance, but wheels slip in sand. So the rover also runs **visual odometry**: it picks ~600 distinctive spots in one navcam frame, finds them again in the next, and works out how the camera must have moved (PnP, with RANSAC throwing out bad matches). When visual odometry succeeds, it replaces the wheel estimate. Comparing the two also gives **slip**: if the wheels turned 1 m but the camera only moved 0.6 m, slip is 40%.
+
+**Where it is on the map.** Even good odometry drifts a little every metre. So every 8 m, the rover takes the terrain it has mapped and slides it around on the **orbital elevation map** until the bumps line up, like fitting a puzzle piece. A good match resets the drift to nearly zero. (The rover starts with a deliberate 0.9 m error, so the first match has something to fix.)
+
+These estimates live in three coordinate frames: `base_link` is the rover, `odom` is where odometry thinks the rover started (smooth, but drifts), and `map` is the orbital map. Orbital fixes move `odom` inside `map`, so the rover's pose never jumps under the controller.
+
+### 2. What's around me? (`enav`)
+
+Every navcam depth pixel becomes a 3D point. The points are dropped into a **height map**: a 12 m × 12 m grid of 5 cm cells, centred on the rover, where each cell stores how high the ground is there. This is the only picture of the terrain the rover uses to judge safety.
+
+Cells the camera has never seen stay *unknown*, and the rover won't drive onto unknown ground. The camera can't see directly under the rover, so it spins in place at startup to map everything around it.
+
+### 3. Which way is safe? (`enav`)
+
+The rover plans at two scales.
+
+**The route (far away).** Every cell of the orbital map gets a cost: steep slopes cost more, rocks the rover has seen cost more, big boulders and *keep-out zones* (like a dune the ground team ruled out) are forbidden. A shortest-path search (Dijkstra) spreads out from the goal and gives every cell its *cost to go*. Rolling downhill on that cost gives the route.
+
+**The next few metres.** The rover has a fixed menu of **972 candidate paths**: turn in place to one of 12 headings, then drive two 1.2 m arcs, each one of 9 curvatures. It ranks them all cheaply (how costly is the path, and how close does it end to the goal?), then checks them best-first for safety until one passes.
+
+**The safety check (ACE).** For each pose along a candidate, *Approximate Clearance Evaluation* looks up the lowest and highest ground under each of the six wheels and pushes those ranges through the suspension geometry. Out comes the **worst case** for body tilt, rocker and bogie angles, and belly clearance. If any worst case breaks a limit (more than 20° of tilt, less than 8 cm under the belly, and so on), the path is rejected. ACE may reject a path that would have been fine, but it never accepts one that isn't, as long as the map is right. It takes only a few multiplications per pose, so checking hundreds of paths takes ~14 ms.
+
+**Thinking while driving.** The rover drives only the first arc of the winner. Meanwhile it is already planning again, so it rarely has to stop.
+
+### 4. Drive, and watch for trouble (`mobility`)
+
+`mobility` turns the rover toward the chosen arc, then steers along it. Independently of the planner, it watches for **faults** and stops the rover when one trips:
+
+| Fault | Trips when |
+| --- | --- |
+| Tilt | The body tilts more than 25° |
+| Suspension | A rocker or bogie gets close to its hard stop |
+| Slip | The wheels slip more than 60% |
+| Stall | A wheel turns much slower than commanded |
+| No safe path | ENav finds no safe path for 5 s |
+
+These limits are looser than ACE's, so a path ACE approved never trips a fault on terrain it measured correctly. A fault means the map was wrong or something unexpected happened.
+
+After a fault the rover waits for a human, as Perseverance does. With auto-recovery on (the `traverse` scenario does this), it backs out 1 m along its own tracks (ground it knows is safe), marks the spot as a keep-out zone, spins to re-map, and tries again, up to 3 times.
+
+### Same ideas as Perseverance
+
+| Perseverance | This repo |
+| --- | --- |
+| ENav path tree + ACE safety check | `enav`, `rover_core/planner`, `rover_core/ace` |
+| Stereo navcam height map | Mast RGB-D navcam, 5 cm height map |
+| Visual odometry over wheel odometry | `visual_odometry` (ORB features + PnP/RANSAC) |
+| IMU + sun finding for attitude | Gyro, gravity and sun sensor filter |
+| Orbital map localization | `global_localization` against an orbital elevation map |
+| Slip, tilt, suspension fault protection | `mobility` |
+
+## Reading Foxglove
+
+![The Foxglove layout with its five panels numbered](assets/foxglove/layout.jpg)
+
+**① 3D view.** The simulated world. The terrain you see here is the real one: the rover never sees it, only its camera and the orbital map.
+
+![3D view close-up: the chosen green arc, red rejected arcs and the cyan route](assets/foxglove/3d.jpg)
+
+![3D view close-up: a grey reached goal and the magenta current goal](assets/foxglove/goals.jpg)
+
+A red fan means ACE is busy rejecting paths, usually next to a rock or slope. The yellow lines just connect the `map`, `odom` and `base_link` frames. To see what the rover sees, open the 3D panel's settings and turn on `/enav/height_cloud` (its height map) or `/enav/cost` (route costs).
+
+**② Navcam.** The image from the mast camera.
+
+**③ Localization error.** How far the rover's position estimate is from the truth, in metres. Orange is odometry alone; blue adds orbital fixes. Blue climbs slowly as odometry drifts, then drops each time an orbital match lands:
+
+![Localization error plot: the blue estimate drops sharply at an orbital fix](assets/foxglove/error.jpg)
+
+**④ Slip.** Near 0 means the wheels are rolling cleanly. At 0.6 the rover faults. Click *ACE paths checked* or *planning ms* in the legend to plot those too.
+
+**⑤ Mobility status.** Scroll down in the panel to see `mode` (0 idle, 1 panorama, 2 driving, 3 fault, 4 recovering), `fault` (0 none, 1 tilt, 2 suspension, 3 slip, 4 stall, 5 no safe path) and a plain-language `detail`.
+
+## Scenarios
+
+Pick one with `SCENARIO`:
 
 ```bash
-SCENARIO=manual ./watod up
+SCENARIO=rock_field ./watod up
 ```
 
 | Scenario | What it shows |
 | --- | --- |
-| `traverse` | ~140 m loop over six waypoints: route planning around craters, rocky mounds and boulder walls that sit across the legs, odometry drift and orbital fixes. The dune is a ground-planned keep-out zone. |
-| `manual` | No waypoints: after its startup panorama the rover waits for you to click a goal. |
-| `rock_field` | Straight into a dense rock field: ACE threads between rocks it cannot straddle. |
-| `sand_trap` | A goal on the sandy flank of a dune (~14–15° there, which ACE accepts) with no keep-out zone. The sand is meant to be too loose to climb, so slip detection should stop the rover, then it backs out and marks the hazard. See *Simulation notes*: in Gazebo the sand has not actually cost the rover traction so far. |
-
-## Reading the 3D view
-
-| What you see | Meaning |
-| --- | --- |
-| Mars surface (`/sim/terrain`) | The simulator's true ground, rocks and sand, lit by the same sun as the navcam. It is for you, not the rover: the rover only knows what its camera and the orbital map show it, so any gap between the rover model and the surface is localization error. Published once (about 3.7 MB), so it adds no ongoing load. |
-| The rover model (body, mast, rockers, bogies, six wheels) | Drawn from its URDF with live joint angles, so you can watch the suspension articulate. The label above it says which goal it is on and how far away it is. |
-| Magenta pillar "GOAL n" | The waypoint it is driving to. Orange: upcoming waypoints. Grey: reached. |
-| Cyan line | The global route: cheapest path to the goal on the cost-to-go grid. |
-| Thick green line | The candidate path ENav chose this cycle; the rover drives its first arc. |
-| Thin red lines | Candidates ACE checked and rejected (too steep, too rough, or not enough clearance). |
-| Grey squares (dark = low, light = high), off by default | The rover's height map from the navcam (`/enav/height_cloud`). |
-| Faint coloured overlay at map height 0, off by default | Route cost: slopes, observed rocks, keep-out zones (`/enav/cost`). |
-
-Turn layers on and off with the eye icons under *Topics* in the 3D panel's settings. The height map and the cost overlay are what the rover itself perceives; the terrain is what is really there.
+| `traverse` (default) | Six waypoints around craters, mounds and boulder walls, with orbital fixes along the way |
+| `manual` | No waypoints: you click goals in Foxglove |
+| `rock_field` | Threading a dense rock field |
+| `sand_trap` | A goal on a sandy dune, meant to trigger slip detection (see [limitations](#known-limitations)) |
 
 ## Operating the rover
 
-- **Send a goal**: in Foxglove's 3D panel use *Publish point* (it publishes `/goal_point` in the `map` frame). This replaces the scenario's waypoints.
-- **Clear a fault**: the rover stops on a fault and waits, like Perseverance waits for the ground team. Clear it with `ros2 service call /mobility/clear_fault std_srvs/srv/Trigger`. With `auto_recover: true` (scenario files) it backs out and retries by itself.
-- **Look around**: `ros2 service call /mobility/panorama std_srvs/srv/Trigger` rotates the rover once in place.
-- **Force an orbital fix**: `ros2 service call /global_localization/localize std_srvs/srv/Trigger`.
-
-Open a shell in a running container with `./watod -t robot` (or `gazeboserver`).
-
-## How it works
-
-```mermaid
-flowchart LR
-  subgraph Gazebo
-    sim[rocker-bogie rover<br/>Mars world]
-  end
-  sim -- /imu /joint_states --> loc[localization]
-  sun[sun_sensor] -- /sun_sensor --> loc
-  sim -- /navcam --> vo[visual_odometry]
-  vo -- /visual_odometry --> loc
-  loc -- odom→base_link, /odom --> enav[enav]
-  sim -- /navcam/depth_image --> enav
-  enav -- /enav/height_map --> gl[global_localization]
-  gl -- map→odom --> enav
-  enav -- /enav/plan --> mob[mobility]
-  loc -- /localization/slip --> mob
-  mob -- /cmd_vel --> sim
-  mob -- /mobility/hazard --> enav
-```
-
-### The world (`src/common/rover_description`)
-
-`tools/gen_world.py` builds everything from `config/world.yaml` and `config/rover.yaml` at build time:
-
-- **Terrain**: smooth spectral-noise plains, craters with rims, a sand dune (sand covers the dune itself, with a ragged edge), three rocky mounds with ~40° flanks (twice the ACE tilt limit), and a flattened landing pad. Meshes are split into tiles because the renderer uses 16-bit vertex indices.
-- **Rocks**: sizes drawn from the Golombek rock-abundance model used for Mars landing-site hazard analysis, with a dense rock field, rubble on the mounds, and boulders up to 2.8 m across (over 1 m tall). Two groups of big boulders form ~7 m walls across traverse legs.
-- **Surfaces**: soil, sand and rock each have their own friction. Sand is set to 0.18, which should be lower than the dune's steepest slope (~15°) needs; that is the intended sand trap.
-- **Textures**: textured for visual odometry (Mars colors, pebbles, sand ripples), with Mars gravity and a sun that matches the sun sensor.
-- **Orbital DEM**: a 25 cm/px map of the same terrain, blurred and noisy like a HiRISE product. The rover's only global reference.
-- **Rover model**: a rocker-bogie rover with a differential (a small Gazebo plugin in `src/sim/rover_sim`), a mast navcam and an IMU.
-
-### Localization: no GPS (`localization`, `visual_odometry`, `global_localization`)
-
-- **Attitude**: the gyro is integrated and corrected toward gravity (roll, pitch) and the sun (heading). The filter's integral term learns the gyro bias. TRIAD initializes it from one gravity sample and one sun vector.
-- **Position**:
-  - Wheel odometry is integrated as it arrives.
-  - When a visual odometry frame covers an interval, its translation replaces the wheel motion over that interval, as Perseverance does.
-  - Only VO's translation within the rover's deck plane is used: the rover cannot rise through its own chassis, and the out-of-plane component is biased (+1.4 % of distance in simulation).
-  - With all wheels still, VO is ignored (zero-velocity update).
-- **Slip**: `1 − VO forward distance / wheel forward distance` over the last 0.6 m driven, signed. 0 is clean rolling, 1 is wheels spinning in place, above 1 is sliding back while the wheels drive forward.
-- **Global fixes**: every 8 m, the local height map is matched against the orbital DEM.
-  - Both are detrended (best-fit plane removed) and compared by normalized cross-correlation over ±2 m and ±3°.
-  - A match must be distinct: `(1 − runner_up) ≥ 2 (1 − best)` for any peak 1 m or more away.
-  - An accepted match replaces `map → odom`.
-- **Height**: matching ignores height, and odometry height drifts (about 1 % of distance from small pitch errors). Since the rover sits on the ground, `map → odom` height continuously follows the DEM under the estimated position (2 s time constant). Without it the rover model floats over, or sinks into, the terrain in Foxglove.
-
-### ENav (`enav`, `rover_core`)
-
-Each cycle (2 Hz), while the rover is still driving the previous arc:
-
-1. **Height map**: navcam depth goes into a rover-centric 5 cm height map. Each cell keeps the most recent observation.
-   - It is a rolling 12 m window (the camera sees ~7 m). Ground that falls out of the window as the rover moves is dropped, not stored.
-   - What the rover needs to remember about the whole world is kept coarsely, in the 25 cm map-frame route cost below: rocks and steps it has seen, and keep-out zones. That's ~230 KB for the 60 m world.
-   - ACE filters only the part of the window paths can reach (~4 m around the rover).
-2. **Route cost** (map frame), combining:
-   - slope cost from the orbital DEM;
-   - step-height cost from what the rover has seen;
-   - keep-out zones, from scenario files and from hazards found by faults.
-
-   Dijkstra from the goal gives a **cost-to-go** for every cell.
-3. **Path tree**: 972 fixed candidates: 12 turn-in-place headings × 9 × 9 curvatures for two 1.2 m arcs. Each is ranked by route cost plus cost-to-go at its endpoint, plus turn and heading-change penalties.
-4. **ACE**: candidates are checked best-first; the first whose every pose passes wins.
-   - For each wheel, the max-filtered height map gives an interval for the ground under it.
-   - The intervals are pushed through the rocker-bogie linkage in closed form to bound pitch, roll, rocker and bogie angles and belly clearance.
-   - Worst cases are compared against the limits in `rover.yaml`.
-   - Unseen terrain is unknown, never assumed flat, except under the rover during a look-around (at startup, and when recovering).
-5. **Mobility** turns in place to the chosen heading, then follows the first arc with pure pursuit.
-
-### Fault protection (`mobility`)
-
-| Fault | Trigger |
+| To… | Do |
 | --- | --- |
-| Tilt | roll/pitch beyond 25° for 0.5 s |
-| Suspension | rocker or bogie near its hard stop for 0.5 s (a bump off a rock edge is ignored) |
-| Slip | slip magnitude above 60 %: spinning in place, or sliding |
-| Stall | commanded wheel turning, measured wheel not, for 2 s |
-| No safe path | ENav found no safe path for 10 cycles in a row |
+| Send a goal | *Publish point* in Foxglove's 3D panel (replaces the scenario's waypoints) |
+| Clear a fault | `ros2 service call /mobility/clear_fault std_srvs/srv/Trigger` |
+| Look around (360° turn) | `ros2 service call /mobility/panorama std_srvs/srv/Trigger` |
+| Force an orbital fix | `ros2 service call /global_localization/localize std_srvs/srv/Trigger` |
 
-On a fault the rover stops. With `auto_recover` it recovers by itself:
-
-- It retraces its own trail backwards for up to 1 m: ground it has just driven over, so no blind turns.
-- For slip, suspension and stall faults it reports a 1.5 m keep-out zone to ENav.
-- After a *no safe path* fault it then looks around: a 360° turn in place, during which ENav throws away its height map and maps the terrain afresh. An odometry error (such as a slip) can leave false steps where terrain seen before it meets terrain seen after it, and those can block every path; a fresh map has none. The turn is not checked by ACE, but it happens on the rover's own trail with fault protection on, like the startup look-around on the landing pad.
-- After `max_recoveries` attempts it waits for the ground. 30 s of fault-free driving restores the budget.
-
-## Measured results
-
-Simulation runs on an Apple M1 (Docker Desktop, software rendering). Errors are against Gazebo ground truth from the `eval` node.
-
-| Scenario | Outcome |
-| --- | --- |
-| `traverse` | **All 6 waypoints reached** in ~6 min (134 m) around the mounds and boulder walls, no faults. Final estimate error 0.10 m; odometry alone drifted 0.4 % of distance. Planning ~14 ms per cycle. An unreachable goal (inside a boulder) gives repeated *no safe path* faults, each followed by a back-out and a look-around, until the recovery budget runs out and the rover waits for the ground. |
-| `rock_field` | Goal reached through the dense rock field, 32.4 m, no faults. Final estimate error 0.12 m, odometry alone 0.45 m (1.4 %). Run with `./watod up`. |
-| `sand_trap` | Both waypoints reached with no faults: the sand did not cost traction in Gazebo (see *Simulation notes*). |
-
-Across runs, odometry alone (wheels + VO) drifts roughly 0.5–3 % of distance driven. The deliberate 0.9 m landing-site error is removed by the first orbital fix, during the startup panorama.
+Run these from a shell inside the robot container: `./watod -t robot`.
 
 ## Development
 
@@ -184,37 +190,24 @@ Inside the container, `src/robot` and `src/common` are mounted at `/ament_ws/src
 colcon build && colcon test && colcon test-result --verbose
 ```
 
-Unit tests cover ACE (including a check that the bounds contain every exact configuration), the path tree, cost-to-go, the planner, the attitude filter, dead reckoning, slip, terrain matching, fault protection and the VO motion solver.
-
-| File | What to change there |
+| To change… | Edit |
 | --- | --- |
-| `src/common/rover_description/config/rover.yaml` | Rover geometry, sensors, ACE and fault limits (used by both the sim and the stack) |
-| `src/common/rover_description/config/world.yaml` | Terrain, craters, dunes, mounds, rock abundance and boulders, sun, friction |
-| `src/robot/bringup_robot/config/params.yaml` | Node parameters |
-| `src/robot/bringup_robot/config/scenarios/*.yaml` | Waypoints, keep-out zones, auto-recovery |
+| Rover geometry, sensors, safety limits | `src/common/rover_description/config/rover.yaml` |
+| Terrain, rocks, sand, sun | `src/common/rover_description/config/world.yaml` |
+| Node parameters | `src/robot/bringup_robot/config/params.yaml` |
+| Waypoints, keep-out zones, auto-recovery | `src/robot/bringup_robot/config/scenarios/*.yaml` |
 
-## Simulation notes
+The algorithms live in `rover_core` as plain C++ with no ROS, so they can be unit tested.
 
-- Performance on an M1 with Foxglove attached: the whole stack uses about 1.3 CPU cores (Gazebo ~100 %, robot nodes ~25 %, Foxglove bridge ~5 %) and runs at real time. What it took, biggest win first:
+## Results
 
-  | Change | Why |
-  | --- | --- |
-  | Shadows off (`sun.shadows` in `world.yaml`) | Gazebo renders in software inside Docker on a Mac; shadow passes doubled its CPU (~300 % → ~150 %). VO tracks the ground texture without them. |
-  | `/clock` at 100 Hz (`rover_sim/SimClock`) | Gazebo's own `/clock` is sent every physics step (250 Hz) to every node running on sim time. |
-  | Joint states at 25 Hz (`rover_sim/JointStates`) | Fortress's publisher sends them every physics step; this also halves `robot_state_publisher`'s TF traffic. |
-  | JPEG navcam for Foxglove (`/navcam/image_viz/compressed`) | ~75 KB/s instead of ~1.2 MB/s of raw images over the websocket. |
-  | Height cloud at 15 cm, every 2 s | ~40 KB/s instead of ~375 KB/s, and far fewer points for Foxglove to draw. |
-  | 12 m height-map window; ACE crops to ~4 m | Less per-cycle work on map cells nothing reads. |
-  | Navcam 320×240 at 5 Hz, physics at 4 ms | Keeps software rendering and physics cheap. |
+The `traverse` scenario reaches all 6 waypoints, with a final position error of 0.10–0.2 m. Runs vary: some are fault-free, others hit a suspension or *no safe path* fault, and the rover recovers by backing out and re-mapping. On an Apple M1, planning takes ~14 ms per cycle, and the whole stack uses about 1.3 CPU cores in real time.
 
-  Everything uses sim time, so a slower machine only slows the run down.
-- The rover drives at 0.4 m/s and turns in place at 0.6 rad/s, much faster than Perseverance (about 0.04 m/s), to keep demos short (`drive` in `rover.yaml`). At 0.5 m/s, bumps off rocks swing the bogies onto their stops.
-- Depth comes straight from Gazebo's RGB-D camera instead of stereo matching.
-- The sun sensor and the `eval` node read Gazebo ground truth (`/sim/*`). Nothing else does.
-- Gazebo's diff drive commands wheel velocities with no torque limit, so wheels never stall in sim; stall detection matters on hardware.
-  - A torque limit was tried. Wheels then saturate while skid-turning in place, and the drive reaction winds the bogies onto their stops.
-- There is no sinkage, and in testing the sand's lower friction did not stop the rover climbing the dune: it stood on ~14° sand without sliding.
-  - So the sand trap does not yet produce slip in simulation.
-  - Slip detection (spin, slide back, slide forward) is covered by unit tests, and `/localization/slip` is live.
-  - On hardware, or with a wheel–soil model, the same fault path applies.
-- Teleporting the rover with Gazebo's `set_pose` service freezes camera rendering; restart the simulator instead.
+## Known limitations
+
+- The rover drives at 0.4 m/s, about 10× faster than Perseverance, to keep demos short.
+- Depth comes straight from Gazebo's RGB-D camera, not stereo matching.
+- Gazebo has no wheel sinkage, and the dune's sand hasn't caused slip yet, so `sand_trap` doesn't trigger a fault. Slip detection is covered by unit tests.
+- Wheels never stall in simulation (no torque limit). Stall detection matters on hardware.
+- Only the sun sensor and the `eval` scorer read Gazebo ground truth. Nothing that navigates does.
+- Don't teleport the rover with Gazebo's `set_pose`: it freezes the camera. Restart the simulator instead.
